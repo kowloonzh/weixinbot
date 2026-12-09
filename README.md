@@ -1,5 +1,7 @@
 # weixinbot
 
+[![CI](https://github.com/kowloonzh/weixinbot/actions/workflows/ci.yml/badge.svg)](https://github.com/kowloonzh/weixinbot/actions/workflows/ci.yml)
+
 把**微信私聊**接到你本机的 AI coding agent 上。Agent 仍然跑在 [herdr](https://herdr.dev) 的
 pane 里、保持完整的终端体验；你用手机微信给它发消息，它的回复通过 `weixinbot-ctl` 回到微信。
 
@@ -208,7 +210,8 @@ pane id 用 `herdr agent list` 查（字段 `pane_id`）。
 ## 开发
 
 ```bash
-go test ./...        # 单元测试
+go test -race ./...  # 单元测试（CI 也跑这个）
+go test ./...        # 快速跑一遍
 go vet ./...
 gofmt -l .
 ./install.sh --build # 只编译，产物在 ./bin
