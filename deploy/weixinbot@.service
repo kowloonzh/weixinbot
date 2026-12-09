@@ -1,0 +1,24 @@
+# systemd user service 模板（多实例）。由 install.sh 安装到 ~/.config/systemd/user/。
+#
+# 启动某个实例：
+#   systemctl --user enable --now weixinbot@work
+# 对应的配置在 ~/.config/weixinbot/work.env。
+#
+# 每个实例有独立的状态目录、ctl socket 和微信账号，互不影响。
+[Unit]
+Description=weixin-bot gateway (%i): WeChat private chat -> herdr agent pane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:%h/.nvm/versions/node/v24.22.3/bin:/usr/local/bin:/usr/bin:/bin
+# %i 是实例名，即 profile。先 source 该 profile 的 env，再显式导出 PROFILE，
+# 保证 env 文件里漏写/写错时状态目录仍然对得上。
+ExecStart=/bin/sh -c 'set -a; . "$HOME/.config/weixinbot/%i.env"; set +a; export WEIXINBOT_PROFILE=%i; exec "$HOME/.local/bin/weixinbot"'
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

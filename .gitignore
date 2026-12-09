@@ -1,0 +1,31 @@
+# ---- 编译产物 ----
+/bin/
+/dist/
+*.exe
+
+# ---- 凭据：绝不入库 ----
+# 微信机器人账号（含 bot token）
+account.json
+**/account.json
+*credentials*.json
+*.pem
+*.key
+# 环境变量文件（模板除外）
+*.env
+.env*
+!deploy/env.example
+
+# ---- 运行状态与日志 ----
+# state.json 里有 context_token、最近联系人，等同凭据
+state.json
+*.state.json
+state.json.tmp
+*.log
+*.log.trim
+*.tmp
+
+# ---- 编辑器 / 系统 ----
+.idea/
+.vscode/
+.claude/
+.DS_Store
