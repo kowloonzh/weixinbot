@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -82,5 +83,69 @@ func TestSessionFlagPrepended(t *testing.T) {
 	first := (*calls)[0]
 	if first[0] != "--session" || first[1] != "work" {
 		t.Fatalf("--session 未前置: %v", first)
+	}
+}
+
+func TestClassifyAgentNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"agent_not_found json", `{"error":{"code":"agent_not_found","message":"agent target w1:p1 not found"}}`, true},
+		{"pane_not_found json", `{"error":{"code":"pane_not_found","message":"pane w1:p1 not found"}}`, true},
+		{"agent_not_found raw", `prefix {"error":{"code":"agent_not_found"}} suffix`, true},
+		{"pane_not_found raw", `prefix {"error":{"code":"pane_not_found"}} suffix`, true},
+		{"server_not_running", `{"error":{"code":"server_not_running","message":"no herdr server"}}`, false},
+		{"other error", `boom`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New("w1:p1", "")
+			h.run = func(ctx context.Context, args ...string) ([]byte, error) {
+				return []byte(tc.out), errors.New("exit status 1")
+			}
+
+			_, err := h.Status(context.Background())
+			if errors.Is(err, ErrAgentNotFound) != tc.want {
+				t.Fatalf("Status errors.Is=%v, want %v (err=%v)", errors.Is(err, ErrAgentNotFound), tc.want, err)
+			}
+
+			_, err = h.Screen(context.Background())
+			if errors.Is(err, ErrAgentNotFound) != tc.want {
+				t.Fatalf("Screen errors.Is=%v, want %v (err=%v)", errors.Is(err, ErrAgentNotFound), tc.want, err)
+			}
+
+			err = h.Inject(context.Background(), "hi")
+			if errors.Is(err, ErrAgentNotFound) != tc.want {
+				t.Fatalf("Inject errors.Is=%v, want %v (err=%v)", errors.Is(err, ErrAgentNotFound), tc.want, err)
+			}
+		})
+	}
+}
+
+func TestFindPaneByTabLabelPrefersAgentPane(t *testing.T) {
+	h := New("w1:p1", "")
+	h.run = func(ctx context.Context, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "tab list":
+			return []byte(`{"result":{"tabs":[{"tab_id":"w1:t1","label":"wx-bot"}]}}`), nil
+		case "pane list":
+			return []byte(`{"result":{"panes":[` +
+				`{"pane_id":"w1:p1","tab_id":"w1:t1","agent":"","agent_status":"unknown"},` +
+				`{"pane_id":"w1:p2","tab_id":"w1:t1","agent":"codex","agent_status":"idle"}` +
+				`]}}`), nil
+		}
+		return nil, errors.New("unexpected command: " + joined)
+	}
+	pane, found, err := h.FindPaneByTabLabel(context.Background(), "wx-bot")
+	if err != nil {
+		t.Fatalf("FindPaneByTabLabel: %v", err)
+	}
+	if !found {
+		t.Fatal("expected found=true")
+	}
+	if pane.PaneID != "w1:p2" || pane.Agent != "codex" {
+		t.Fatalf("got pane=%+v, want w1:p2 with agent codex", pane)
 	}
 }

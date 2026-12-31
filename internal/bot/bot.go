@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -27,10 +28,25 @@ import (
 const (
 	queueSize = 64
 	// seenTTL 是跨重启去重的保留窗口：比通道的正常重放窗口长即可。
-	seenTTL        = 30 * time.Minute
-	injectDeadline = 10 * time.Minute
-	readyPollEvery = 2 * time.Second
+	seenTTL           = 30 * time.Minute
+	injectDeadline    = 10 * time.Minute
+	readyPollEvery    = 2 * time.Second
+	agentReadyTimeout = 90 * time.Second
 )
+
+type agentManager interface {
+	Target() string
+	SetTarget(target string)
+	Status(ctx context.Context) (string, error)
+	Ready(ctx context.Context) (bool, error)
+	Inject(ctx context.Context, text string) error
+	FindPaneByTabLabel(ctx context.Context, label string) (manager.Pane, bool, error)
+	CreateTab(ctx context.Context, cwd, label string) (string, error)
+	RunInPane(ctx context.Context, paneID, command string) error
+	WaitAgentReady(ctx context.Context, paneID string, timeout time.Duration) error
+}
+
+var _ agentManager = (*manager.Herdr)(nil)
 
 type job struct {
 	text     string
@@ -41,11 +57,15 @@ type job struct {
 type Bot struct {
 	cfg     *config.Config
 	wx      *wechat.Client
-	mgr     *manager.Herdr
+	mgr     agentManager
 	st      *store.Store
 	log     *log.Logger
 	logFile *retain.File
 	q       chan job
+
+	injectDeadline    time.Duration
+	readyPollEvery    time.Duration
+	agentReadyTimeout time.Duration
 
 	// 「正在输入」指示的缓存与状态
 	typingMu      sync.Mutex
@@ -69,15 +89,18 @@ func New(cfg *config.Config) (*Bot, error) {
 		return nil, err
 	}
 	return &Bot{
-		cfg:           cfg,
-		wx:            wechat.New(cfg.BaseURL, cfg.Token),
-		mgr:           manager.New(cfg.ManagerPane, cfg.Session),
-		st:            st,
-		log:           logger,
-		q:             make(chan job, queueSize),
-		logFile:       logFile,
-		typingTickets: map[string]typingEntry{},
-		typingActive:  map[string]bool{},
+		cfg:               cfg,
+		wx:                wechat.New(cfg.BaseURL, cfg.Token),
+		mgr:               manager.New(cfg.ManagerPane, cfg.Session),
+		st:                st,
+		log:               logger,
+		q:                 make(chan job, queueSize),
+		logFile:           logFile,
+		injectDeadline:    injectDeadline,
+		readyPollEvery:    readyPollEvery,
+		agentReadyTimeout: agentReadyTimeout,
+		typingTickets:     map[string]typingEntry{},
+		typingActive:      map[string]bool{},
 	}, nil
 }
 
@@ -104,7 +127,7 @@ func (b *Bot) Run(ctx context.Context) error {
 	if st, err := b.mgr.Status(ctx); err != nil {
 		b.log.Printf("警告：读取 agent 状态失败：%v", err)
 	} else {
-		b.log.Printf("目标 agent %s 当前状态：%s", b.mgr.Target, st)
+		b.log.Printf("目标 agent %s 当前状态：%s", b.mgr.Target(), st)
 	}
 
 	// 每次启动都把规则交代一遍：agent 会话可能是复用的，上次不一定读过规则。
@@ -136,8 +159,8 @@ func (b *Bot) Run(ctx context.Context) error {
 //  3. 都没有就新建 tab 并起 agent。
 func (b *Bot) ensureTarget(ctx context.Context) error {
 	if b.cfg.ManagerPane != "" {
-		b.mgr.Target = b.cfg.ManagerPane
-		b.log.Printf("使用指定 pane：%s", b.mgr.Target)
+		b.mgr.SetTarget(b.cfg.ManagerPane)
+		b.log.Printf("使用指定 pane：%s", b.mgr.Target())
 		return nil
 	}
 	label := b.cfg.PaneLabel
@@ -148,7 +171,7 @@ func (b *Bot) ensureTarget(ctx context.Context) error {
 		return fmt.Errorf("查找已有 pane 失败: %w", err)
 	}
 	if found && pane.Agent != "" {
-		b.mgr.Target = pane.PaneID
+		b.mgr.SetTarget(pane.PaneID)
 		b.log.Printf("复用已有 pane %s（agent=%s），不新建 tab", pane.PaneID, pane.Agent)
 		return nil
 	}
@@ -164,15 +187,29 @@ func (b *Bot) ensureTarget(ctx context.Context) error {
 		b.log.Printf("标签为「%s」的 tab 已存在但没有 agent，复用 pane %s", label, pane.PaneID)
 	}
 
-	b.mgr.Target = pane.PaneID
+	b.mgr.SetTarget(pane.PaneID)
 	b.log.Printf("在 pane %s 里启动 agent：%s（cwd=%s）", pane.PaneID, b.cfg.AgentCmd, b.cfg.AgentCwd)
 	if err := b.mgr.RunInPane(ctx, pane.PaneID, b.cfg.AgentCmd); err != nil {
 		return fmt.Errorf("启动 agent 失败: %w", err)
 	}
-	if err := b.mgr.WaitAgentReady(ctx, pane.PaneID, 90*time.Second); err != nil {
+	timeout := b.agentReadyTimeout
+	if timeout <= 0 {
+		timeout = agentReadyTimeout
+	}
+	if err := b.mgr.WaitAgentReady(ctx, pane.PaneID, timeout); err != nil {
 		return fmt.Errorf("agent 没能就绪: %w", err)
 	}
 	b.log.Printf("agent 已就绪")
+	return nil
+}
+
+// recoverTarget 在自动模式下发现目标 agent/pane 不存在时重新定位或拉起，并重新交代规则。
+func (b *Bot) recoverTarget(ctx context.Context) error {
+	b.log.Printf("检测到目标 agent（%s）不存在，尝试自动重新拉起…", b.mgr.Target())
+	if err := b.ensureTarget(ctx); err != nil {
+		return err
+	}
+	b.injectRules(ctx)
 	return nil
 }
 
@@ -281,39 +318,102 @@ func (b *Bot) worker(ctx context.Context) {
 	}
 }
 
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
 func (b *Bot) inject(ctx context.Context, j job) {
+	recovered := false
+	pollEvery := b.readyPollEvery
+	if pollEvery <= 0 {
+		pollEvery = readyPollEvery
+	}
+	for {
+		if !b.waitReady(ctx, &recovered) {
+			return
+		}
+
+		b.startTyping(ctx, j.senderID)
+
+		if err := b.mgr.Inject(ctx, b.cfg.MessagePrefix+j.text); err != nil {
+			b.stopTyping(ctx, j.senderID)
+			if b.cfg.ManagerPane == "" && errors.Is(err, manager.ErrAgentNotFound) && !recovered {
+				recovered = true
+				if recErr := b.recoverTarget(ctx); recErr != nil {
+					b.log.Printf("自动重新拉起 agent 失败：%v", recErr)
+					b.notify(ctx, "agent 已退出，自动重新拉起失败："+recErr.Error())
+					return
+				}
+				if !sleepCtx(ctx, pollEvery) {
+					return
+				}
+				continue
+			}
+			b.log.Printf("注入失败：%v", err)
+			b.notify(ctx, "消息注入 agent 失败："+err.Error())
+			return
+		}
+		b.log.Printf("已注入 agent")
+		return
+	}
+}
+
+func (b *Bot) waitReady(ctx context.Context, recovered *bool) bool {
 	b.log.Printf("等待 agent 空闲…")
-	deadline := time.Now().Add(injectDeadline)
+	dl := b.injectDeadline
+	if dl <= 0 {
+		dl = injectDeadline
+	}
+	pollEvery := b.readyPollEvery
+	if pollEvery <= 0 {
+		pollEvery = readyPollEvery
+	}
+	deadline := time.Now().Add(dl)
 	for {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		ok, err := b.mgr.Ready(ctx)
 		if err != nil {
+			if b.cfg.ManagerPane == "" && errors.Is(err, manager.ErrAgentNotFound) {
+				if !*recovered {
+					*recovered = true
+					if recErr := b.recoverTarget(ctx); recErr != nil {
+						b.log.Printf("自动重新拉起 agent 失败：%v", recErr)
+						b.notify(ctx, "agent 已退出，自动重新拉起失败："+recErr.Error())
+						return false
+					}
+					deadline = time.Now().Add(dl)
+					if !sleepCtx(ctx, pollEvery) {
+						return false
+					}
+					continue
+				}
+				b.log.Printf("agent 重新拉起后仍不可用，放弃注入：%v", err)
+				b.notify(ctx, "agent 重新拉起后仍不可用，请检查 herdr 终端。")
+				return false
+			}
 			b.log.Printf("检查 agent 空闲状态失败：%v", err)
 		} else if ok {
-			break
+			return true
 		}
 		if time.Now().After(deadline) {
 			b.log.Printf("等待 agent 超时，放弃注入")
 			b.notify(ctx, "agent 一直没空闲，这条消息没能送进去，请稍后重发。")
-			return
+			return false
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(readyPollEvery):
+		if !sleepCtx(ctx, pollEvery) {
+			return false
 		}
 	}
-
-	b.startTyping(ctx, j.senderID)
-
-	if err := b.mgr.Inject(ctx, b.cfg.MessagePrefix+j.text); err != nil {
-		b.log.Printf("注入失败：%v", err)
-		b.notify(ctx, "消息注入 agent 失败："+err.Error())
-		return
-	}
-	b.log.Printf("已注入 agent")
 }
 
 func (b *Bot) handleCtl(ctx context.Context, req ctl.Request) ctl.Response {
@@ -364,6 +464,9 @@ func (b *Bot) resolveRecipient(explicit string) (string, error) {
 
 // sendTo 发消息给指定用户。context token 取自该用户最近一次消息（没有就留空）。
 func (b *Bot) sendTo(ctx context.Context, to, text string) error {
+	if b.wx == nil {
+		return nil
+	}
 	if err := b.wx.SendText(ctx, to, b.st.ContextToken(to), text); err != nil {
 		return err
 	}
@@ -419,7 +522,7 @@ const (
 
 // startTyping 显示「对方正在输入…」。尽力而为：失败只记日志，不影响消息流。
 func (b *Bot) startTyping(ctx context.Context, userID string) {
-	if userID == "" {
+	if userID == "" || b.wx == nil {
 		return
 	}
 	ticket := b.typingTicket(ctx, userID)

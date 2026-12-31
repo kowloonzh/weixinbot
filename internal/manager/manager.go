@@ -7,16 +7,22 @@ package manager
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
 
+// ErrAgentNotFound 表示目标 herdr agent 或 pane 已不存在（如进程退出或 tab 被关闭）。
+var ErrAgentNotFound = errors.New("agent not found")
+
 // Herdr 通过 herdr CLI 的 agent API 操作 pane 里的 agent。
 type Herdr struct {
-	// Target 是 herdr agent target（pane id，如 w1:p1B7）。
-	Target string
+	mu sync.RWMutex
+	// target 是 herdr agent target（pane id，如 w1:p1B7）。
+	target string
 	// Session 非空时给每条命令加 --session。
 	Session string
 	// QuietWindow 是判定「人没在输入」所需的画面静止时长。
@@ -29,12 +35,26 @@ type Herdr struct {
 // New 创建 adapter。
 func New(target, session string) *Herdr {
 	return &Herdr{
-		Target:      target,
+		target:      target,
 		Session:     session,
 		QuietWindow: 3 * time.Second,
 		run:         runHerdr,
 		sleep:       sleepCtx,
 	}
+}
+
+// Target 返回当前目标 pane id（并发安全）。
+func (h *Herdr) Target() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.target
+}
+
+// SetTarget 更新目标 pane id（并发安全）。
+func (h *Herdr) SetTarget(target string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.target = target
 }
 
 func runHerdr(ctx context.Context, args ...string) ([]byte, error) {
@@ -63,11 +83,33 @@ func (h *Herdr) herdr(ctx context.Context, args ...string) ([]byte, error) {
 	return h.run(ctx, args...)
 }
 
+func classifyHerdrErr(out []byte, err error) error {
+	if err == nil || errors.Is(err, ErrAgentNotFound) {
+		return err
+	}
+	var resp struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(out, &resp) == nil {
+		if resp.Error.Code == "agent_not_found" || resp.Error.Code == "pane_not_found" {
+			return fmt.Errorf("%w: %w", ErrAgentNotFound, err)
+		}
+		return err
+	}
+	s := string(out)
+	if strings.Contains(s, `"code":"agent_not_found"`) || strings.Contains(s, `"code":"pane_not_found"`) {
+		return fmt.Errorf("%w: %w", ErrAgentNotFound, err)
+	}
+	return err
+}
+
 // Status 返回 herdr 的 agent_status：idle/working/blocked/done/unknown。
 func (h *Herdr) Status(ctx context.Context) (string, error) {
-	out, err := h.herdr(ctx, "agent", "get", h.Target)
+	out, err := h.herdr(ctx, "agent", "get", h.Target())
 	if err != nil {
-		return "", err
+		return "", classifyHerdrErr(out, err)
 	}
 	var resp struct {
 		Result struct {
@@ -84,8 +126,11 @@ func (h *Herdr) Status(ctx context.Context) (string, error) {
 
 // Screen 读取 pane 当前可见画面，用于判断人是否正在输入。
 func (h *Herdr) Screen(ctx context.Context) (string, error) {
-	out, err := h.herdr(ctx, "pane", "read", h.Target, "--source", "visible")
-	return string(out), err
+	out, err := h.herdr(ctx, "pane", "read", h.Target(), "--source", "visible")
+	if err != nil {
+		return string(out), classifyHerdrErr(out, err)
+	}
+	return string(out), nil
 }
 
 // Ready 判断现在能否注入：agent 空闲/完成，且画面在 QuietWindow 内没有变化。
@@ -121,8 +166,8 @@ func (h *Herdr) Ready(ctx context.Context) (bool, error) {
 
 // Inject 用 herdr agent prompt 提交一条消息（bracketed paste + 回车）。
 func (h *Herdr) Inject(ctx context.Context, text string) error {
-	_, err := h.herdr(ctx, "agent", "prompt", h.Target, text)
-	return err
+	out, err := h.herdr(ctx, "agent", "prompt", h.Target(), text)
+	return classifyHerdrErr(out, err)
 }
 
 func truncate(s string, n int) string {
@@ -244,10 +289,22 @@ func (h *Herdr) FindPaneByTabLabel(ctx context.Context, label string) (Pane, boo
 	if err != nil {
 		return Pane{}, false, err
 	}
+	var fallback Pane
+	hasFallback := false
 	for _, p := range panes {
-		if p.TabID == tabID {
+		if p.TabID != tabID {
+			continue
+		}
+		if p.Agent != "" {
 			return p, true, nil
 		}
+		if !hasFallback {
+			fallback = p
+			hasFallback = true
+		}
+	}
+	if hasFallback {
+		return fallback, true, nil
 	}
 	return Pane{}, false, nil
 }
